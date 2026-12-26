@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: ComOffice viewer service
-  version: 0.2.0
-  summary: A document's pages as images, their text, and the document as PDF, for <comofficekit-viewer>.
+  version: 0.3.0
+  summary: A document's pages as images, their text, and the document as PDF, for <comofficekit-viewer>; conversion.
   description: |
     The contract between the web component (viewer/comofficekit-viewer.js) and a service that draws documents with
     the ComOffice SDK. server/ implements it in .NET; any back end that answers these requests the same way can serve
@@ -14,9 +14,25 @@ info:
     A page's text comes with where it is drawn, so the component can lay it over the page's image, transparent, to be
     selected and found. It is in points (1/72 inch) from the page's top-left corner, y down: a point is dpi / 72 pixels
     of the page's image.
+
+    `POST /convert` turns a file into a PDF or page images in one request, and keeps nothing.
+
+    **Access.** A service may take requests from anyone who can reach it, or only with an API key, sent as
+    `Authorization: Bearer <key>`. With keys, a browser reads a document with a token your server signs for it,
+    sent as `?token=` on the document's reads (`GET /documents/{id}` and below); it never holds a key. A token is
+    `<expires>.<signature>`: `expires` is when it stops working, in seconds since 1970-01-01 UTC, and `signature` is
+    base64url, without padding, of HMAC-SHA256 with the service's signing key (as UTF-8) over
+    `<document id>.<expires>`. `GET /embed?document=<id>&token=<token>` is a page that shows the document, for an
+    iframe.
+
+    **Limits.** Each request has a time limit (504 past it), a largest body (413) and a most pages a document may have
+    (413). A service may say why in its problem detail.
   license:
     name: MIT
     identifier: MIT
+security:
+  - {}
+  - apiKey: []
 paths:
   /documents:
     post:
@@ -41,9 +57,13 @@ paths:
               schema: { $ref: '#/components/schemas/Document' }
         '400':
           $ref: '#/components/responses/Problem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/Problem'
         '422':
+          $ref: '#/components/responses/Problem'
+        '503':
           $ref: '#/components/responses/Problem'
         '504':
           $ref: '#/components/responses/Problem'
@@ -53,12 +73,22 @@ paths:
     get:
       summary: A document already open
       description: What POST answered for it. For a document the host's own server opened, and gave the page its id.
+      security: &read
+        - {}
+        - apiKey: []
+        - token: []
+      parameters:
+        - $ref: '#/components/parameters/Token'
       responses:
         '200':
           description: The document.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Document' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: No document is open with this id.
     delete:
@@ -66,6 +96,8 @@ paths:
       responses:
         '204':
           description: Closed, and the service's copy deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           description: No document is open with this id.
   /documents/{id}/pages/{page}:
@@ -78,17 +110,21 @@ paths:
         schema: { type: integer, minimum: 1 }
     get:
       summary: One page as PNG
+      security: *read
       parameters:
-        - name: dpi
-          in: query
-          description: Dots per inch. 96 draws a page at the size a screen shows it at 100 %.
-          schema: { type: number, minimum: 24, maximum: 300, default: 96 }
+        - $ref: '#/components/parameters/Dpi'
+        - $ref: '#/components/parameters/Width'
+        - $ref: '#/components/parameters/Token'
       responses:
         '200':
           description: The page.
           content:
             image/png:
               schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: No such document or page.
         '504':
@@ -103,12 +139,19 @@ paths:
         schema: { type: integer, minimum: 1 }
     get:
       summary: One page's text and where it is drawn
+      security: *read
+      parameters:
+        - $ref: '#/components/parameters/Token'
       responses:
         '200':
           description: The page's text.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PageText' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: No such document or page.
         '504':
@@ -118,6 +161,9 @@ paths:
       - $ref: '#/components/parameters/Id'
     get:
       summary: Every page's text, for searching
+      security: *read
+      parameters:
+        - $ref: '#/components/parameters/Token'
       responses:
         '200':
           description: Each page's text, in order.
@@ -130,6 +176,10 @@ paths:
                   pages:
                     type: array
                     items: { $ref: '#/components/schemas/PageText' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: No document is open with this id.
         '504':
@@ -140,23 +190,171 @@ paths:
     get:
       summary: The document as PDF
       description: Sent with no file name, so a browser shows it rather than saving it.
+      security: *read
+      parameters:
+        - $ref: '#/components/parameters/Token'
       responses:
         '200':
           description: The PDF.
           content:
             application/pdf:
               schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: No document is open with this id.
         '504':
           $ref: '#/components/responses/Problem'
+  /convert:
+    post:
+      summary: Convert a file, keeping nothing
+      description: |
+        The file is the request body, its format from the file name in `name`. The answer is the document as PDF
+        (`to=pdf`), one page as PNG (`to=png&page=n`), or every page as PNG in a ZIP (`to=png`), its entries
+        page-0001.png and on. A thumbnail is a page by width: `to=png&page=1&width=256`. Files to save are answered
+        with a file name, from `name`.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: The file's name, such as report.docx. Its extension gives the format.
+          schema: { type: string }
+        - name: to
+          in: query
+          schema: { type: string, enum: [pdf, png], default: pdf }
+        - name: page
+          in: query
+          description: With to=png, the one page to draw, from 1. Left out, every page.
+          schema: { type: integer, minimum: 1 }
+        - $ref: '#/components/parameters/Dpi'
+        - $ref: '#/components/parameters/Width'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: The converted file.
+          headers:
+            ComOfficeKit-Pages:
+              description: How many pages the document has.
+              schema: { type: integer }
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            image/png:
+              schema: { type: string, format: binary }
+            application/zip:
+              schema: { type: string, format: binary }
+        '400':
+          $ref: '#/components/responses/Problem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '413':
+          $ref: '#/components/responses/Problem'
+        '422':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+        '504':
+          $ref: '#/components/responses/Problem'
+  /embed:
+    get:
+      summary: A page that shows a document, for an iframe
+      description: |
+        The component, the size of the page, showing `document`. Its requests carry `token`. It may be shown in a frame
+        only by the sites the service allows (Content-Security-Policy frame-ancestors), and it sends no Referer.
+      security:
+        - {}
+      parameters:
+        - name: document
+          in: query
+          required: true
+          schema: { type: string }
+        - name: token
+          in: query
+          description: A token signed for the document; needed when the service takes API keys.
+          schema: { type: string }
+        - name: toolbar
+          in: query
+          schema: { type: string, enum: [none] }
+        - name: text-layer
+          in: query
+          schema: { type: string, enum: [none] }
+        - name: zoom
+          in: query
+          schema: { type: number }
+      responses:
+        '200':
+          description: The page.
+          content:
+            text/html:
+              schema: { type: string }
+  /healthz:
+    get:
+      summary: Whether the service runs
+      security:
+        - {}
+      responses:
+        '200':
+          description: It runs.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+  /readyz:
+    get:
+      summary: Whether the service can take documents
+      description: Ready once a worker has the licence active. Not ready says why, when it knows.
+      security:
+        - {}
+      responses:
+        '200':
+          description: Ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
+        '503':
+          description: Not ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
 components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: One of the service's API keys. For your servers, never a browser.
+    token:
+      type: apiKey
+      in: query
+      name: token
+      description: A token your server signed for one document, until it expires.
   parameters:
     Id:
       name: id
       in: path
       required: true
       schema: { type: string }
+    Token:
+      name: token
+      in: query
+      description: A token signed for this document, when the request carries no API key.
+      schema: { type: string }
+    Dpi:
+      name: dpi
+      in: query
+      description: Dots per inch. 96 draws a page at the size a screen shows it at 100 %.
+      schema: { type: number, minimum: 24, maximum: 300, default: 96 }
+    Width:
+      name: width
+      in: query
+      description: The image's width in pixels, in place of dpi, as for a thumbnail; its height follows the page's.
+      schema: { type: integer, minimum: 16, maximum: 2048 }
   schemas:
     Document:
       type: object
@@ -174,6 +372,12 @@ components:
             properties:
               requested: { type: string }
               used: { type: string }
+    Problem:
+      type: object
+      properties:
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
     PageText:
       description: The text a page draws, in lines, in the order they are drawn.
       type: object
@@ -203,6 +407,14 @@ components:
         spans:
           type: array
           items: { $ref: '#/components/schemas/PageTextSpan' }
+    Readiness:
+      type: object
+      required: [ready, workers, running]
+      properties:
+        ready: { type: boolean }
+        workers: { type: integer, description: The worker processes the service runs. }
+        running: { type: integer, description: Those ready to take documents. }
+        problem: { type: [string, 'null'], description: Why none is, when the service knows. }
     PageTextSpan:
       description: A stretch of a line in one size at one baseline.
       type: object
@@ -219,13 +431,18 @@ components:
           type: array
           items: { type: number }
   responses:
+    Unauthorized:
+      description: No API key, or no token for this document. The answer carries WWW-Authenticate.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: A token that this service did not sign, that is for another document, or that has expired.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     Problem:
       description: Refused, with the reason in detail (RFC 9457).
       content:
         application/problem+json:
-          schema:
-            type: object
-            properties:
-              title: { type: string }
-              status: { type: integer }
-              detail: { type: string }
+          schema: { $ref: '#/components/schemas/Problem' }

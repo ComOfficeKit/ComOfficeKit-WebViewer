@@ -8,6 +8,7 @@
 //   service      the viewer service's address (api/openapi.yaml); the page's own folder when left out
 //   src          a document to fetch and show: the component sends it to the service
 //   document     the id of a document the service already has open (your server opened it): shown, never uploaded
+//   token        a link's token your server signed for that document, sent with each request for it
 //   name         the file name to send with src's document, when its address does not end in one
 //   zoom         1 is 100 %; the toolbar changes it. Left out, a page wider than the view is fitted to its width
 //   credentials  "include" to send cookies to the service and to src's host (fetch's credentials)
@@ -103,7 +104,7 @@ const MARKUP = `
 `;
 
 export class ComOfficeKitViewer extends HTMLElement {
-  static observedAttributes = ['src', 'document', 'service', 'zoom', 'credentials', 'text-layer'];
+  static observedAttributes = ['src', 'document', 'token', 'service', 'zoom', 'credentials', 'text-layer'];
 
   #root;
   #pages;
@@ -361,7 +362,7 @@ export class ComOfficeKitViewer extends HTMLElement {
     let response = null;
     let answer = null;
     try {
-      response = await fetch(`${this.service}documents/${encodeURIComponent(id)}`, { credentials: this.#credentials() });
+      response = await fetch(this.#documentUrl(id), { credentials: this.#credentials() });
       answer = await response.json().catch(() => null);
     } catch { }
     if (choice !== this.#choice) return;
@@ -395,7 +396,7 @@ export class ComOfficeKitViewer extends HTMLElement {
     this.#say(`${name ? `${name}: ` : ''}${info.pages} page${info.pages === 1 ? '' : 's'}`
               + (fonts ? `. Fonts the service lacks: ${fonts}` : ''));
     const pdf = this.#root.querySelector('.pdf');
-    pdf.href = `${this.service}documents/${encodeURIComponent(info.id)}/pdf`;
+    pdf.href = this.#documentUrl(info.id, '/pdf');
 
     // Each page waits as a placeholder, and asks for its image when it comes near the view.
     this.#lazy = new IntersectionObserver(entries => {
@@ -458,7 +459,7 @@ export class ComOfficeKitViewer extends HTMLElement {
   #request(page) {
     const dpi = this.#dpi();
     page.dataset.dpi = String(dpi);
-    page.firstElementChild.src = `${this.service}documents/${encodeURIComponent(this.#id)}/pages/${page.dataset.page}?dpi=${dpi}`;
+    page.firstElementChild.src = this.#documentUrl(this.#id, `/pages/${page.dataset.page}`, `dpi=${dpi}`);
     this.#addTextLayer(page);
   }
 
@@ -501,7 +502,7 @@ export class ComOfficeKitViewer extends HTMLElement {
   // A page's text, asked for once: from every page's text when a search has asked for it, else on its own.
   #pageText(n) {
     if (!this.#texts.has(n)) {
-      const url = `${this.service}documents/${encodeURIComponent(this.#id)}/pages/${n}/text`;
+      const url = this.#documentUrl(this.#id, `/pages/${n}/text`);
       this.#texts.set(n, fetch(url, { credentials: this.#credentials() })
         .then(response => (response.ok ? response.json() : null)).catch(() => null)
         .then(text => { this.#texts.set(n, text); return text; }));
@@ -511,7 +512,7 @@ export class ComOfficeKitViewer extends HTMLElement {
 
   #everyPagesText() {
     if (!this.#allText) {
-      const url = `${this.service}documents/${encodeURIComponent(this.#id)}/text`;
+      const url = this.#documentUrl(this.#id, '/text');
       this.#allText = fetch(url, { credentials: this.#credentials() })
         .then(response => (response.ok ? response.json() : null)).catch(() => null)
         .then(answer => {
@@ -735,6 +736,14 @@ export class ComOfficeKitViewer extends HTMLElement {
   #setOrRemove(name, value) {
     if (value == null || value === '') this.removeAttribute(name);
     else this.setAttribute(name, String(value));
+  }
+
+  // An address for the document at the service, with the token when there is one. A document this element sent
+  // needs none: the token is for a document your server opened.
+  #documentUrl(id, path = '', query = '') {
+    const token = this.#owned ? '' : this.getAttribute('token') || '';
+    const parts = [query, token && `token=${encodeURIComponent(token)}`].filter(Boolean).join('&');
+    return `${this.service}documents/${encodeURIComponent(id)}${path}${parts ? `?${parts}` : ''}`;
   }
 
   #credentials() {
